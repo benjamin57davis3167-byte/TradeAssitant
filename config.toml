@@ -1,0 +1,103 @@
+# Cấu hình watcher. Sửa file này rồi chạy lại watcher là áp dụng.
+
+symbol = "BTCUSDT"
+intervals = ["15m", "1h", "4h", "6h"]
+history_bars = 500                                   # số nến lịch sử nạp khi khởi động / kết nối lại
+
+# Endpoint dữ liệu thị trường công khai của Binance (không cần API key, không đặt lệnh được).
+rest_base = "https://data-api.binance.vision"
+ws_base = "wss://data-stream.binance.vision"
+
+[indicators]
+ema_fast = 20
+ema_slow = 50
+ema_trend = 200
+rsi_period = 14
+rsi_overbought = 70
+rsi_oversold = 30
+atr_period = 14
+breakout_lookback = 20        # phá đỉnh/đáy của N nến trước đó
+volume_window = 50
+volume_z_threshold = 3.0      # khối lượng cao hơn trung bình bao nhiêu độ lệch chuẩn thì báo
+
+[alerts]
+cooldown_bars = 3             # cùng loại tín hiệu, cùng khung: không báo lại trong N nến
+telegram = false              # bật true + điền TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID trong .env
+
+# ---------------------------------------------------------------------------
+# Paper trading (tiền ảo). Không bao giờ gửi lệnh lên sàn.
+[paper]
+enabled = true                # tiền ảo, không bao giờ gửi lệnh lên sàn
+strategy = "trend_follow"     # trend_follow | trend_pullback | breakout | mean_reversion
+signal_interval = "6h"        # khung xét tín hiệu (walk-forward 2021-26: 6h tốt nhất; 1h/2h lỗ)
+market = "futures"            # spot (chỉ long) | futures (long + short)
+equity = 1000                 # vốn ảo ban đầu (USDT)
+risk_pct = 3.0                # lỗ tối đa mỗi lệnh = 3% vốn (= ký quỹ 10% vốn × stop ở -30% ROE)
+
+[markets.spot]
+fee_rate = 0.001              # 0,1% mỗi chiều (taker)
+slippage = 0.0002
+
+[markets.futures]
+fee_rate = 0.0005             # 0,05% mỗi chiều (taker USDⓈ-M)
+slippage = 0.0002
+leverage = 3                  # trần đòn bẩy: khối lượng tối đa = vốn × leverage
+funding_rate_8h = 0.0001      # funding trung bình giả định: long trả, short nhận
+
+# Tham số chiến thuật. stop = stop_atr × ATR(1h); chốt lời = tp_r × khoảng cách stop;
+# max_bars = số giờ tối đa giữ lệnh.
+[strategies.trend_pullback]
+stop_atr = 1.5
+tp_r = 2.0
+max_bars = 48
+rsi_min_long = 40
+rsi_max_long = 70
+rsi_min_short = 30
+rsi_max_short = 60
+
+[strategies.breakout]
+stop_atr = 1.5
+tp_r = 2.5
+max_bars = 72
+min_volume_z = 1.5
+
+[strategies.mean_reversion]
+stop_atr = 1.5
+tp_r = 1.5
+max_bars = 24
+require_trend = false         # true: chỉ bắt đáy khi xu hướng 4h tăng (và ngược lại cho short)
+
+# Theo xu hướng trên khung 4h: mua khi giá 4h đóng trên đỉnh `lookback` nến (bán khống khi
+# đóng dưới đáy), không đặt chốt lời; thoát bằng stop kéo theo = đỉnh/đáy tốt nhất ∓ trail_atr × ATR(4h).
+[strategies.trend_follow]
+lookback = 60                 # 20 | 40 | 60 | 100 nến khung tín hiệu (6h: 60 nến = 15 ngày; chọn bằng walk-forward 2021-24)
+stop_atr = 2.0                # stop ban đầu = stop_atr × ATR(khung tín hiệu)
+trail_atr = 4.0
+tp_r = 0                      # không dùng
+max_bars = 2160               # tối đa 90 ngày
+trend_filter = true           # chỉ vào lệnh cùng chiều EMA200 của khung tín hiệu
+# Bộ lọc C (funding): bỏ lệnh khi đám đông đã dồn về phía đó. Funding trung bình 3 ngày, %/8h.
+funding_long_max = 0.015      # không mua khi funding > 0,015% (phe long quá đông)
+funding_short_min = -0.002    # không bán khống khi funding < -0,002% (phe short quá đông)
+# Thêm vào lệnh đang thắng (walk-forward 6h: lãi 2024-26 từ +38% lên +54%).
+pyramid_max = 2               # thêm tối đa 2 lần
+pyramid_r = 1.0               # mỗi khi giá đi thêm 1R từ lần vào gần nhất (xét lúc đóng nến 6h)
+pyramid_frac = 0.5            # mỗi lần thêm = 1/2 khối lượng ban đầu
+pyramid_risk_cap = 1.0        # chỉ thêm nếu chạm stop vẫn không lỗ quá rủi ro ban đầu (3% vốn)
+
+# ---------------------------------------------------------------------------
+# Đặt lệnh THẬT lên Binance Futures theo đúng chiến thuật ở [paper] / [strategies.trend_follow].
+# Mặc định TẮT. Bật thử trên testnet trước: enabled = true, testnet = true,
+# và điền BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET trong .env.
+# Tiền thật cần CẢ HAI: testnet = false VÀ biến môi trường LIVE_TRADING_CONFIRM=I_UNDERSTAND_REAL_MONEY
+# (do chính bạn đặt), cùng BINANCE_API_KEY / BINANCE_API_SECRET (key chỉ quyền Futures trading,
+# KHÔNG bật quyền rút tiền, giới hạn IP).
+[live]
+enabled = false
+testnet = true
+testnet_base = "https://demo-fapi.binance.com"   # nếu không kết nối được thử "https://testnet.binancefuture.com"
+capital_usdt = 1000           # vốn tối đa bot dùng để tính khối lượng (lấy min với số dư thật)
+max_notional_usdt = 3000      # trần giá trị một vị thế (USDT), chặn lỗi tính khối lượng
+leverage = 5                  # đòn bẩy đặt trên sàn (chỉ quyết định ký quỹ; rủi ro vẫn là 3%/lệnh)
+margin_type = "CROSSED"       # CROSSED | ISOLATED
+kill_drawdown_pct = 40        # số dư giảm 40% từ đỉnh → ngừng vào lệnh mới (lệnh đang mở vẫn giữ stop)

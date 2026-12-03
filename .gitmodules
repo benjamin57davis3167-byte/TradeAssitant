@@ -1,0 +1,6 @@
+[submodule "skills/binance-skills-hub"]
+	path = skills/binance-skills-hub
+	url = https://github.com/benjamin57davis3167-byte/binance-skills-hub.git
+[submodule "skills/claude-trading-skills"]
+	path = skills/claude-trading-skills
+	url = https://github.com/agiprolabs/claude-trading-skills.git
