@@ -227,7 +227,7 @@ def pyramid(pos: Position, prev: dict, cur: dict, p: dict, market: Market, equit
     ex = pos.extra
     if ex.get("kind") == "range":
         return
-    if ex.get("adds", 0) >= p["pyramid_max"] or not ex.get("qty0"):
+    if ex.get("adds", 0) >= p["pyramid_max"] or not ex.get("qty0") or ex.get("dcas"):
         return
     long = pos.side == "long"
     sgn = 1 if long else -1
@@ -247,6 +247,69 @@ def pyramid(pos: Position, prev: dict, cur: dict, p: dict, market: Market, equit
     pos.entry, pos.qty = avg, qty
     ex["adds"] = ex.get("adds", 0) + 1
     ex["last_add"] = fill
+
+
+def _dca_signal(side: str, prev: dict, cur: dict, p: dict) -> bool:
+    """'Good signal' to average down. Rules (dca_signal):
+    none       always
+    rsi        1h RSI <= dca_rsi (long) / >= 100 - dca_rsi (short)
+    bounce     signal-TF trend still intact (close vs EMA200) and the 1h bar closes beyond the
+               previous 1h high (long) / low (short)
+    rsi_trend  rsi rule and trend still intact"""
+    rule = p.get("dca_signal", "none")
+    long = side == "long"
+    lvl = p.get("dca_rsi", 30)
+    rsi_ok = _valid(cur.get("rsi")) and (cur["rsi"] <= lvl if long else cur["rsi"] >= 100 - lvl)
+    c4, e4 = cur.get("close_4h"), cur.get("ema_trend_4h")
+    trend_ok = _valid(c4) and _valid(e4) and (c4 > e4 if long else c4 < e4)
+    if rule == "none":
+        return True
+    if rule == "rsi":
+        return rsi_ok
+    if rule == "bounce":
+        return trend_ok and (cur["close"] > prev["high"] if long else cur["close"] < prev["low"])
+    if rule == "rsi_trend":
+        return rsi_ok and trend_ok
+    raise ValueError(f"dca_signal không hợp lệ: {rule}")
+
+
+def dca(pos: Position, prev: dict, cur: dict, p: dict, market: Market, equity: float) -> None:
+    """Average down a losing position once, only on a 'good signal' (off unless dca_max is set).
+
+    At a 1h close, if price is >= dca_trigger_r x the initial stop distance against the entry,
+    the stop has not been hit and _dca_signal agrees, add dca_frac x the initial quantity. The
+    stop does not move; the add is shrunk so the total loss at the stop stays <= dca_risk_cap x
+    the initial risk (skipped if less than a quarter of the planned add fits). Afterwards the
+    whole position takes profit at dca_tp_pct above (long) / below (short) the new average
+    price, if set; otherwise the normal trailing exit applies. No pyramiding after a DCA.
+    """
+    if not p.get("dca_max"):
+        return
+    ex = pos.extra
+    if ex.get("kind") == "range" or ex.get("dcas", 0) >= p["dca_max"] or not ex.get("qty0") or ex.get("adds"):
+        return
+    long = pos.side == "long"
+    sgn = 1 if long else -1
+    r0 = ex["risk0"] / ex["qty0"]
+    if sgn * (pos.entry - cur["close"]) < p.get("dca_trigger_r", 0.5) * r0:
+        return
+    if not _dca_signal(pos.side, prev, cur, p):
+        return
+    fill = entry_fill(pos.side, cur["close"], market)
+    per_unit = sgn * (fill - pos.stop)                 # extra loss per unit added if the stop hits
+    if per_unit <= 0:
+        return
+    room = p.get("dca_risk_cap", 1.5) * ex["risk0"] - pos.qty * sgn * (pos.entry - pos.stop)
+    planned = ex["qty0"] * p.get("dca_frac", 1.0)
+    add = min(planned, room / per_unit, equity * market.leverage / fill - pos.qty)
+    if add < 0.25 * planned:
+        return
+    qty = pos.qty + add
+    pos.entry = (pos.entry * pos.qty + fill * add) / qty
+    pos.qty = qty
+    ex["dcas"] = ex.get("dcas", 0) + 1
+    if p.get("dca_tp_pct"):
+        pos.take_profit = pos.entry * (1 + sgn * p["dca_tp_pct"])
 
 
 def vol_scaled_risk(risk_pct: float, cur: dict, p: dict) -> float:
@@ -289,6 +352,7 @@ def advance(pos: Position | None, equity: float, prev: dict, cur: dict, name: st
             else:
                 trail_stop(pos, cur, cur.get("atr_4h"))
                 pyramid(pos, prev, cur, p, market, equity + sum(t["pnl"] for t in closed))
+                dca(pos, prev, cur, p, market, equity + sum(t["pnl"] for t in closed))
         equity += sum(t["pnl"] for t in closed)
     if pos is None and allow_entry and equity > 0:
         e = entry_signal(prev, cur, name, p, ind_cfg, market.allow_short)

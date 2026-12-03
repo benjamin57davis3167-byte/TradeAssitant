@@ -28,12 +28,35 @@ def _ts(ms: int) -> str:
     return pd.Timestamp(ms, unit="ms", tz="UTC").tz_convert("Asia/Ho_Chi_Minh").strftime("%Y-%m-%d %H:%M")
 
 
+def variant_cfg(cfg: dict, v: dict) -> dict:
+    """Config for a parallel paper book: [[paper.variants]] entry with optional signal_interval,
+    risk_pct, equity, symbols, max_open and a `params` table merged into the strategy params."""
+    import copy
+    c = copy.deepcopy(cfg)
+    for k in ("signal_interval", "risk_pct", "equity", "symbols", "max_open", "strategy"):
+        if k in v:
+            c["paper"][k] = v[k]
+    name = c["paper"]["strategy"]
+    c["strategies"][name] = {**c["strategies"][name], **v.get("params", {})}
+    return c
+
+
+def paper_books(cfg: dict, data_dir: Path) -> list["PaperTrader"]:
+    """Main paper book (data/paper.json) plus one per [[paper.variants]] (data/paper_<name>.json)."""
+    books = [PaperTrader(cfg, data_dir)]
+    for v in cfg["paper"].get("variants", []):
+        books.append(PaperTrader(variant_cfg(cfg, v), data_dir, state_file=f"paper_{v['name']}.json",
+                                 label=v["name"]))
+    return books
+
+
 class PaperTrader:
     """Several symbols sharing one virtual account, processed on a common 1h clock in the same
     order as portfolio.simulate_portfolio (symbols in config order, at most `max_open` open)."""
 
-    def __init__(self, cfg: dict, data_dir: Path, state_file: str = "paper.json"):
+    def __init__(self, cfg: dict, data_dir: Path, state_file: str = "paper.json", label: str = "chính"):
         pc = cfg["paper"]
+        self.label = label
         self.name = pc["strategy"]
         self.params = cfg["strategies"][self.name]
         self.ind_cfg = cfg["indicators"]
@@ -142,7 +165,9 @@ class PaperTrader:
     def summary(self) -> dict:
         t = self.state["trades"]
         eq, eq0 = self.state["equity"], self.state["start_equity"]
-        out = {"strategy": self.name, "market": self.market.name, "symbols": self.symbols,
+        out = {"book": self.label, "strategy": self.name, "market": self.market.name, "symbols": self.symbols,
+               "signal_interval": self.sig, "lookback": self.params.get("lookback"),
+               "dca": bool(self.params.get("dca_max")),
                "risk_pct": self.risk_pct, "equity": round(eq, 2), "return_pct": round((eq / eq0 - 1) * 100, 2),
                "trades": len(t), "wins": sum(x["pnl"] > 0 for x in t)}
         open_ = {sym: {"side": p.side, "entry": float(f"{p.entry:.6g}"), "stop": float(f"{p.stop:.6g}"),
@@ -155,7 +180,7 @@ class PaperTrader:
     def _opened_event(self, sym: str, pos: Position, bar: dict) -> dict:
         notional = pos.qty * pos.entry
         fund = bar.get("funding_3d")
-        return {"event": "OPEN", "symbol": sym, "time": _ts(pos.opened_at), "side": pos.side,
+        return {"event": "OPEN", "book": self.label, "symbol": sym, "time": _ts(pos.opened_at), "side": pos.side,
                 "entry": float(f"{pos.entry:.6g}"),
                 "funding_3d": None if fund is None or pd.isna(fund) else round(float(fund), 4),
                 "stop": float(f"{pos.stop:.6g}"), "qty": round(pos.qty, 6), "notional": round(notional, 2),
@@ -165,7 +190,7 @@ class PaperTrader:
                 "reason": pos.reason, "equity": round(self.state["equity"], 2)}
 
     def _closed_event(self, t: dict) -> dict:
-        return {"event": "CLOSE", "symbol": t["symbol"], "time": _ts(t["closed_at"]), "side": t["side"],
+        return {"event": "CLOSE", "book": self.label, "symbol": t["symbol"], "time": _ts(t["closed_at"]), "side": t["side"],
                 "entry": t["entry"], "exit": t["exit"], "reason": t["reason"], "pnl": round(t["pnl"], 2),
                 "r": t["r"], "fees": round(t["fees"], 2), "hours": t["hours"],
                 "equity": round(self.state["equity"], 2)}
@@ -174,12 +199,13 @@ class PaperTrader:
 def format_event(e: dict) -> str:
     side = "MUA (long)" if e["side"] == "long" else "BÁN KHỐNG (short)"
     coin = e.get("symbol", "BTCUSDT").removesuffix("USDT")
+    tag = "PAPER" if e.get("book", "chính") == "chính" else f"PAPER [{e['book']}]"
     if e["event"] == "OPEN":
-        return (f"📄 PAPER mở lệnh {side} {coin} @ {e['entry']:,.2f}\n"
+        return (f"📄 {tag} mở lệnh {side} {coin} @ {e['entry']:,.2f}\n"
                 f"Stop {e['stop']:,.2f} | {e['qty']} {coin} ≈ {e['notional']:,.0f} USDT "
                 f"(đòn bẩy {e['leverage']}x) | rủi ro {e['risk_usdt']:,.2f} USDT\n"
                 f"{e['reason']}\nVốn ảo {e['equity']:,.2f} USDT | {e['time']}")
     icon = "✅" if e["pnl"] > 0 else "❌"
-    return (f"{icon} PAPER đóng lệnh {side} {coin} @ {e['exit']:,.2f} ({e['reason']})\n"
+    return (f"{icon} {tag} đóng lệnh {side} {coin} @ {e['exit']:,.2f} ({e['reason']})\n"
             f"Vào {e['entry']:,.2f} | lãi/lỗ {e['pnl']:+,.2f} USDT ({e['r']:+}R) | giữ {e['hours']:.0f} giờ\n"
             f"Vốn ảo {e['equity']:,.2f} USDT | {e['time']}")

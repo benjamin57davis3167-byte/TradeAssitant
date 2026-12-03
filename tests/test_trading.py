@@ -326,3 +326,48 @@ def test_vol_scaled_risk_and_range_positions_skip_trend_tools():
     q, _, _, opened = advance(None, 1000, {"close_time_4h": 1}, dict(_sig_bar(), high=100.5, low=99.5, close_time=H),
                               "range_revert", rp, IND, FUT, 3.0)
     assert opened and q.extra["trail_atr"] == 0 and q.extra["kind"] == "range" and q.max_bars == 72
+
+
+def test_dca_averages_down_once_on_signal_and_sets_tp():
+    from binance_watcher.trading import dca
+    p = {"dca_max": 1, "dca_signal": "rsi", "dca_rsi": 30, "dca_trigger_r": 0.5, "dca_tp_pct": 0.01,
+         "dca_frac": 1.0, "dca_risk_cap": 1.2}
+    q = pos(stop=95.0, tp=float("inf"), qty=2.0)          # entry 100, risk0 = 10 (2 x 5)
+    q.extra = {"qty0": 2.0, "risk0": 10.0}
+    prev = {"high": 99.0, "low": 97.0}
+    dca(q, prev, {"close": 98.5, "rsi": 20}, p, FUT, 1000)  # only 0.3R against: wait
+    assert q.qty == 2.0
+    dca(q, prev, {"close": 97.0, "rsi": 45}, p, FUT, 1000)  # 0.6R against but no signal
+    assert q.qty == 2.0
+    dca(q, prev, {"close": 97.0, "rsi": 25}, p, FUT, 1000)
+    fill = 97.0 * (1 + FUT.slippage)
+    # room = 1.2 x 10 - 2 x 5 = 2; extra loss per unit at the stop = fill - 95 = 2 -> add 1.0 (< planned 2.0)
+    add = 2.0 / (fill - 95.0)
+    assert q.qty == pytest.approx(2.0 + add)
+    assert q.qty * (q.entry - q.stop) == pytest.approx(12.0)          # total risk capped at 1.2R
+    assert q.take_profit == pytest.approx(q.entry * 1.01)
+    n = q.qty
+    dca(q, prev, {"close": 96.0, "rsi": 10}, p, FUT, 1000)            # only once
+    assert q.qty == n
+
+
+def test_dca_skips_winners_and_short_mirror():
+    from binance_watcher.trading import dca
+    p = {"dca_max": 1, "dca_signal": "none", "dca_trigger_r": 0.5, "dca_tp_pct": 0.01, "dca_risk_cap": 2.0}
+    w = pos(stop=95.0, tp=float("inf"), qty=2.0)
+    w.extra = {"qty0": 2.0, "risk0": 10.0, "adds": 1}                  # already pyramided: a winner
+    dca(w, {}, {"close": 97.0}, p, FUT, 1000)
+    assert w.qty == 2.0
+    s = Position("trend_follow", "short", 0, 100.0, 105.0, float("-inf"), 2.0, 10.0, 2160)
+    s.extra = {"qty0": 2.0, "risk0": 10.0}
+    dca(s, {}, {"close": 103.0}, p, FUT, 1000)
+    assert s.qty == pytest.approx(4.0) and s.entry > 100.0
+    assert s.take_profit == pytest.approx(s.entry * 0.99)
+
+
+def test_dca_take_profit_closes_whole_position_through_advance():
+    from binance_watcher.trading import check_exit
+    q = pos(stop=95.0, tp=float("inf"), qty=2.0)
+    q.take_profit = 99.5
+    ex = check_exit(q, {"open": 98.0, "high": 99.6, "low": 97.5, "close": 99.0}, 5)
+    assert ex == (99.5, "take_profit")

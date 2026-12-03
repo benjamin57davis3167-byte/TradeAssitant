@@ -105,3 +105,18 @@ max_notional_usdt = 2500      # trần giá trị một vị thế (USDT); 2 v�
 leverage = 5                  # đòn bẩy đặt trên sàn (chỉ quyết định ký quỹ; rủi ro vẫn là 3%/lệnh)
 margin_type = "CROSSED"       # CROSSED | ISOLATED
 kill_drawdown_pct = 40        # số dư giảm 40% từ đỉnh → ngừng vào lệnh mới (lệnh đang mở vẫn giữ stop)
+
+# ---------------------------------------------------------------------------
+# Các bản paper chạy SONG SONG để so sánh (tiền ảo, vốn riêng, không đặt lệnh lên sàn).
+# Mỗi bản lưu ở data/paper_<name>.json. Bản chính ở trên ([paper]) là bản chạy testnet/live.
+[[paper.variants]]
+name = "4h_20"                # khung 4h, phá đỉnh/đáy 20 nến; rủi ro 1,25% để sụt ngang bản chính
+signal_interval = "4h"
+risk_pct = 1.25
+params = { lookback = 20 }
+
+[[paper.variants]]
+name = "6h_60_dca"            # bản chính + DCA: lỗ 0,5R thì nhồi 1 lần (bằng lệnh đầu), thoát cả lệnh ở +1%
+params = { dca_max = 1, dca_signal = "none", dca_trigger_r = 0.5, dca_tp_pct = 0.01, dca_frac = 1.0, dca_risk_cap = 1.5 }
+# dca_signal: none | rsi (RSI 1h quá bán/quá mua) | bounce (xu hướng còn + nến 1h bật lại) | rsi_trend
+# dca_risk_cap = 1.5: nếu chạm stop sau khi nhồi, lỗ tối đa 1,5 lần rủi ro ban đầu

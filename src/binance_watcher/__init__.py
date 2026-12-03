@@ -28,7 +28,7 @@ from .context import ContextCache
 from .exchange import BinanceFutures
 from .executor import LiveExecutor, credentials, safe_step
 from .notify import Notifier
-from .paper import PaperTrader, format_event
+from .paper import PaperTrader, format_event, paper_books
 from .sentiment import fetch_recent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,15 +54,17 @@ def snapshot_row(frame: pd.DataFrame) -> dict:
 
 
 def snapshot(cfg: dict, computed: dict[str, pd.DataFrame], context: dict | None = None,
-             paper: "PaperTrader | None" = None) -> dict:
+             papers: "list[PaperTrader] | None" = None) -> dict:
     snap = {
         "symbol": cfg["symbol"],
         "updated": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
         "intervals": {i: snapshot_row(f) for i, f in computed.items()},
         "context": context,
     }
-    if paper:
-        snap["paper"] = paper.summary()
+    if papers:
+        snap["paper"] = papers[0].summary()
+        if len(papers) > 1:
+            snap["paper_variants"] = {p.label: p.summary() for p in papers[1:]}
     return snap
 
 
@@ -127,15 +129,14 @@ def merge_bar(df: pd.DataFrame, row: dict, keep: int) -> pd.DataFrame:
     return df.tail(keep).reset_index(drop=True)
 
 
-def subscriptions(cfg: dict, trading: bool) -> dict[str, list[str]]:
-    """{symbol: [intervals]}: the alert symbol with every configured interval, plus 1h and the
-    signal interval for each traded symbol (paper.symbols) when paper or live trading is on."""
+def subscriptions(cfg: dict, engines: list) -> dict[str, list[str]]:
+    """{symbol: [intervals]}: the alert symbol with every configured interval, plus 1h and each
+    engine's signal interval for every symbol a paper book or the live executor trades."""
     subs = {cfg["symbol"]: list(cfg["intervals"])}
-    if trading:
-        pc = cfg["paper"]
-        for sym in pc.get("symbols") or [cfg["symbol"]]:
+    for e in engines:
+        for sym in e.symbols:
             ivs = subs.setdefault(sym, [])
-            for iv in ("1h", pc.get("signal_interval", "4h")):
+            for iv in ("1h", e.sig):
                 if iv not in ivs:
                     ivs.append(iv)
     return subs
@@ -159,10 +160,11 @@ async def run(cfg: dict) -> None:
     async with httpx.AsyncClient(timeout=15) as client:
         notifier = Notifier(data_dir, cfg["alerts"].get("telegram", False), client)
         ctx_cache = ContextCache(client, sym)
-        paper = None
+        papers: list[PaperTrader] = []
         if cfg.get("paper", {}).get("enabled"):
-            paper = PaperTrader(cfg, data_dir)
-            log.info("Paper trading BẬT: %s", paper.summary())
+            papers = paper_books(cfg, data_dir)
+            for p in papers:
+                log.info("Paper trading BẬT [%s]: %s", p.label, p.summary())
         execu = None
         lc = cfg.get("live", {})
         if lc.get("enabled"):
@@ -173,17 +175,18 @@ async def run(cfg: dict) -> None:
             await execu.setup()
             print("LIVE " + json.dumps({"mode": "testnet" if lc.get("testnet", True) else "THẬT",
                                         "base": base, "symbols": execu.symbols, "ready": True}), flush=True)
-        subs = subscriptions(cfg, bool(paper or execu))
-        engines = [e for e in (paper, execu.engine if execu else None) if e]
+        engines = papers + ([execu.engine] if execu else [])
+        subs = subscriptions(cfg, engines)
         traded = {s for e in engines for s in e.symbols}
-        sig = engines[0].sig if engines else None
+        sigs = {"1h"} | {e.sig for e in engines}
         while True:
             try:
                 data = await load_all(client, cfg, subs)
                 computed = {i: indicators.compute(f, ind_cfg) for i, f in data[sym].items() if i in cfg["intervals"]}
-                await run_paper(paper, data, notifier, client)
+                for p in papers:
+                    await run_paper(p, data, notifier, client)
                 await run_live(execu, data, notifier, client)
-                snap = snapshot(cfg, computed, await ctx_cache.get(), paper)
+                snap = snapshot(cfg, computed, await ctx_cache.get(), papers)
                 notifier.write_state(snap)
                 print("READY " + json.dumps(snap, ensure_ascii=False), flush=True)
                 async for s_sym, interval, row in feed.stream_closed_klines(cfg["ws_base"], subs):
@@ -197,10 +200,11 @@ async def run(cfg: dict) -> None:
                             if cooldown.allow(interval, s.type, bar_index):
                                 s.context = ctx
                                 await notifier.emit(s)
-                    if s_sym in traded and interval in ("1h", sig):
-                        await run_paper(paper, data, notifier, client)
+                    if s_sym in traded and interval in sigs:
+                        for p in papers:
+                            await run_paper(p, data, notifier, client)
                         await run_live(execu, data, notifier, client)
-                    notifier.write_state(snapshot(cfg, computed, ctx, paper))
+                    notifier.write_state(snapshot(cfg, computed, ctx, papers))
                     log.info("%s %s đóng nến %.6g", s_sym, interval, row["close"])
                 raise ConnectionError("stream ended")
             except asyncio.CancelledError:

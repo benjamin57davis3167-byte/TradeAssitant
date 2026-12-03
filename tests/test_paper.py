@@ -228,3 +228,18 @@ def test_old_single_symbol_state_is_migrated(tmp_path):
     assert pt.state["equity"] == 1012.5 and pt.state["last_bar"] == 123
     assert pt.pos == {"BTCUSDT": None, "ETHUSDT": None}
     assert pt.state["trades"][0]["symbol"] == "BTCUSDT"
+
+
+def test_paper_variants_have_own_state_and_params(tmp_path):
+    from binance_watcher.paper import paper_books
+    c = cfg()
+    c["paper"]["variants"] = [{"name": "fast", "signal_interval": "4h", "risk_pct": 1.25, "params": {"lookback": 20}},
+                              {"name": "dca", "params": {"dca_max": 1}}]
+    books = paper_books(c, tmp_path)
+    assert [b.label for b in books] == ["chính", "fast", "dca"]
+    assert books[1].risk_pct == 1.25 and books[1].params["lookback"] == 20
+    assert books[2].params["dca_max"] == 1 and "dca_max" not in books[0].params   # no leak into the main book
+    assert books[1].path.name == "paper_fast.json"
+    ev = {"event": "OPEN", "book": "fast", "symbol": "ETHUSDT", "side": "long", "entry": 1.0, "stop": 0.9,
+          "qty": 1, "notional": 1, "leverage": 1, "risk_usdt": 1, "reason": "x", "equity": 1, "time": "t"}
+    assert format_event(ev).startswith("📄 PAPER [fast] mở lệnh MUA (long) ETH")
