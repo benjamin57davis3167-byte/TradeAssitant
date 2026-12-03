@@ -67,7 +67,11 @@ def build_frames(cfg: dict, symbols: list[str], signal: str, start_ms: int,
 
 def simulate_portfolio(frames: dict[str, pd.DataFrame], cfg: dict, market: Market, params: dict,
                        risk_pct: float, start_ms: int, end_ms: int, max_open: int,
-                       equity0: float = 1000.0) -> tuple[list[dict], list[float]]:
+                       equity0: float = 1000.0, deposit_monthly: float = 0.0,
+                       ledger: list | None = None) -> tuple[list[dict], list[float]]:
+    """deposit_monthly: cash added at the first bar of every new UTC month inside the span
+    (sizing then uses the bigger account). ledger, if given, receives one row per month:
+    {"month", "equity" (before that month's deposit), "deposited" (total so far, incl. equity0)}."""
     # A value may also be (frame, strategy_name, params): several strategies sharing one account.
     books = {k: (v if isinstance(v, tuple) else (v, "trend_follow", params)) for k, v in frames.items()}
     frames = {k: v[0] for k, v in books.items()}
@@ -76,7 +80,18 @@ def simulate_portfolio(frames: dict[str, pd.DataFrame], cfg: dict, market: Marke
     clock = sorted(set().union(*(d.keys() for d in idx.values())))
     pos: dict[str, object] = {s: None for s in frames}
     equity, trades, curve = equity0, [], [equity0]
+    deposited, month = equity0, None
     for t in clock:
+        if start_ms <= t < end_ms:
+            m = pd.Timestamp(t, unit="ms").strftime("%Y-%m")
+            if month is not None and m != month:
+                if ledger is not None:
+                    ledger.append({"month": month, "equity": equity, "deposited": deposited})
+                if deposit_monthly:
+                    equity += deposit_monthly
+                    deposited += deposit_monthly
+                    curve.append(equity)
+            month = m
         for s in frames:
             i = idx[s].get(t)
             if i is None or i == 0:
@@ -99,6 +114,8 @@ def simulate_portfolio(frames: dict[str, pd.DataFrame], cfg: dict, market: Marke
             equity += c["pnl"]
             trades.append(c)
             curve.append(equity)
+    if ledger is not None and month is not None:
+        ledger.append({"month": month, "equity": equity, "deposited": deposited})
     return trades, curve
 
 

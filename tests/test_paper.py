@@ -252,3 +252,22 @@ def test_positions_keeps_two_coins_opened_on_the_same_bar_apart():
                "fees": 1.0, "reason": "stop"}]
     pos = backtest.positions(trades)
     assert len(pos) == 2 and {p["symbol"] for p in pos} == {"BTCUSDT", "ETHUSDT"}
+
+
+def test_portfolio_monthly_deposits_grow_the_account_and_sizing():
+    from binance_watcher.portfolio import simulate_portfolio
+    c = cfg()
+    df1 = klines(series(), H)
+    frame = strategy.prepare(df1, to_4h(df1), IND)
+    mk = Market.from_cfg("futures", c)
+    end = int(frame["close_time"].iloc[-1]) + 1
+    p = c["strategies"]["trend_follow"]
+    plain, _ = simulate_portfolio({"A": frame}, c, mk, p, 3.0, 0, end, 1)
+    led = []
+    dep, _ = simulate_portfolio({"A": frame}, c, mk, p, 3.0, 0, end, 1, deposit_monthly=1000.0, ledger=led)
+    months = len(led)
+    assert months >= 2 and led[-1]["deposited"] == 1000.0 + 1000.0 * (months - 1)
+    # same signals, but later trades are sized from the bigger account
+    assert [t["opened_at"] for t in dep] == [t["opened_at"] for t in plain]
+    late = [i for i, t in enumerate(dep) if t["opened_at"] > 40 * 24 * H]
+    assert late and all(dep[i]["qty"] > plain[i]["qty"] for i in late)
