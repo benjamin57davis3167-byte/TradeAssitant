@@ -72,8 +72,10 @@ def simulate_portfolio(frames: dict[str, pd.DataFrame], cfg: dict, market: Marke
     """deposit_monthly: cash added at the first bar of every new UTC month inside the span
     (sizing then uses the bigger account). ledger, if given, receives one row per month:
     {"month", "equity" (before that month's deposit), "deposited" (total so far, incl. equity0)}."""
-    # A value may also be (frame, strategy_name, params): several strategies sharing one account.
+    # A value may also be (frame, strategy_name, params[, risk_pct]): several strategies sharing one
+    # account, each optionally with its own risk per trade.
     books = {k: (v if isinstance(v, tuple) else (v, "trend_follow", params)) for k, v in frames.items()}
+    risks = {k: (v[3] if len(v) > 3 else risk_pct) for k, v in books.items()}
     frames = {k: v[0] for k, v in books.items()}
     rows = {s: f[f["close_time"] <= end_ms].to_dict("records") for s, f in frames.items()}
     idx = {s: {r["close_time"]: i for i, r in enumerate(rs)} for s, rs in rows.items()}
@@ -98,9 +100,9 @@ def simulate_portfolio(frames: dict[str, pd.DataFrame], cfg: dict, market: Marke
                 continue
             n_open = sum(p is not None for p in pos.values())
             allow = start_ms <= t < end_ms and (pos[s] is not None or n_open < max_open)
-            _, strat, prm = books[s]
+            _, strat, prm = books[s][:3]
             pos[s], equity, closed, _ = advance(pos[s], equity, rows[s][i - 1], rows[s][i], strat,
-                                                prm, cfg["indicators"], market, risk_pct, allow_entry=allow)
+                                                prm, cfg["indicators"], market, risks[s], allow_entry=allow)
             for c in closed:
                 c["symbol"] = s
             if closed:
