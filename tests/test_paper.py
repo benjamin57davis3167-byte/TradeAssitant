@@ -61,7 +61,7 @@ def test_paper_matches_backtest_bar_by_bar(tmp_path):
     for k in range(5, len(df1) + 1):
         d1 = df1.iloc[:k]
         last = d1["close_time"].iloc[-1]
-        pt.update(d1, df4[df4["close_time"] <= last], now_ms=last + 1000)
+        pt.update({"BTCUSDT": (d1, df4[df4["close_time"] <= last])}, now_ms=last + 1000)
     got = pt.state["trades"]
     assert [(t["side"], t["opened_at"], t["closed_at"], t["reason"]) for t in got] == \
            [(t["side"], t["opened_at"], t["closed_at"], t["reason"]) for t in expected]
@@ -77,14 +77,14 @@ def test_waits_for_4h_bar_on_boundary_and_resumes_after_restart(tmp_path):
     d1 = df1.iloc[:k]
     last = int(d1["close_time"].iloc[-1])
     assert (last + 1) % (4 * H) == 0
-    assert pt.update(d1, df4[df4["close_time"] < last], now_ms=last) == []
+    assert pt.update({"BTCUSDT": (d1, df4[df4["close_time"] < last])}, now_ms=last) == []
     assert pt.state["last_bar"] is None                       # nothing processed yet
-    pt.update(d1, df4[df4["close_time"] <= last], now_ms=last)
+    pt.update({"BTCUSDT": (d1, df4[df4["close_time"] <= last])}, now_ms=last)
     assert pt.state["last_bar"] == last
     # restart: state comes back from disk, including an open position if any
     pt2 = PaperTrader(c, tmp_path)
     assert pt2.state["last_bar"] == last and pt2.state["equity"] == pt.state["equity"]
-    assert (pt2.pos is None) == (pt.pos is None)
+    assert pt2.pos == pt.pos
 
 
 def test_no_entry_on_stale_bar(tmp_path):
@@ -100,13 +100,13 @@ def test_no_entry_on_stale_bar(tmp_path):
     last = int(d1["close_time"].iloc[-1])
     stale = PaperTrader(c, tmp_path / "a")
     (tmp_path / "a").mkdir()
-    assert stale.update(d1, df4[df4["close_time"] <= last], now_ms=last + 3 * H) == []
+    assert stale.update({"BTCUSDT": (d1, df4[df4["close_time"] <= last])}, now_ms=last + 3 * H) == []
     fresh_dir = tmp_path / "b"
     fresh_dir.mkdir()
-    ev = PaperTrader(c, fresh_dir).update(d1, df4[df4["close_time"] <= last], now_ms=last + 60_000)
+    ev = PaperTrader(c, fresh_dir).update({"BTCUSDT": (d1, df4[df4["close_time"] <= last])}, now_ms=last + 60_000)
     assert len(ev) == 1 and ev[0]["event"] == "OPEN" and ev[0]["side"] == "long"
     assert ev[0]["risk_usdt"] == pytest.approx(30.0, rel=0.01)  # 3% of 1000
-    assert "PAPER mở lệnh MUA" in format_event(ev[0])
+    assert "PAPER mở lệnh MUA (long) BTC" in format_event(ev[0])
 
 
 def test_funding_filter_blocks_crowded_long_live(tmp_path):
@@ -125,7 +125,7 @@ def test_funding_filter_blocks_crowded_long_live(tmp_path):
         (tmp_path / sub).mkdir()
         pt = PaperTrader(c, tmp_path / sub)
         assert pt.needs_sentiment
-        ev = pt.update(d1, d4, now_ms=last + 60_000, fg=None, funding=fu(rate))
+        ev = pt.update({"BTCUSDT": (d1, d4)}, now_ms=last + 60_000, sentiment={"BTCUSDT": (None, fu(rate))})
         assert (len(ev) == 1) == opens
     assert ev[0]["funding_3d"] == 0.005
 
@@ -143,7 +143,7 @@ def test_signal_interval_6h_waits_for_6h_bar(tmp_path):
     d6 = pd.DataFrame({"open_time": g["open_time"].first(), "open": g["open"].first(), "high": g["high"].max(),
                        "low": g["low"].min(), "close": g["close"].last(), "volume": g["volume"].sum(),
                        "close_time": g["close_time"].last()}).reset_index(drop=True)
-    assert not pt.pending(d1, d6.iloc[:-1]) and pt.pending(d1, d6)
+    assert not pt.pending({"BTCUSDT": (d1, d6.iloc[:-1])}) and pt.pending({"BTCUSDT": (d1, d6)})
 
 
 def test_portfolio_single_symbol_matches_backtest():
@@ -170,3 +170,61 @@ def test_portfolio_respects_max_open():
     two, _ = simulate_portfolio({"A": frame, "B": frame.copy()}, c, mk, c["strategies"]["trend_follow"],
                                 3.0, 0, end, max_open=1)
     assert {t["symbol"] for t in two} == {"A"}   # identical signals: B never gets a slot
+
+
+def two_coin_cfg():
+    c = cfg()
+    c["paper"].update(symbols=["AAA", "BBB"], max_open=1, risk_pct=2.0)
+    return c
+
+
+def test_multi_coin_paper_matches_portfolio_backtest(tmp_path):
+    """Two coins, one shared account, max_open=1: the live paper book must reproduce
+    portfolio.simulate_portfolio trade for trade (order, sizing from shared equity, slot limit)."""
+    from binance_watcher.portfolio import simulate_portfolio
+    c = two_coin_cfg()
+    d = {"AAA": klines(series(seed=1), H), "BBB": klines(series(seed=7) * 0.03, H)}
+    d4 = {k: to_4h(v) for k, v in d.items()}
+    frames = {k: strategy.prepare(d[k], d4[k], IND) for k in d}
+    end = int(d["AAA"]["close_time"].iloc[-1])
+    mk = Market.from_cfg("futures", c)
+    expected, _ = simulate_portfolio(frames, c, mk, c["strategies"]["trend_follow"], 2.0, 0, end + 1, max_open=1)
+    expected = [t for t in expected if t["reason"] != "end"]
+    assert {t["symbol"] for t in expected} == {"AAA", "BBB"}  # both coins must actually trade
+
+    pt = PaperTrader(c, tmp_path)
+    for k in range(5, len(d["AAA"]) + 1):
+        last = d["AAA"]["close_time"].iloc[k - 1]
+        book = {s: (d[s].iloc[:k], d4[s][d4[s]["close_time"] <= last]) for s in d}
+        pt.update(book, now_ms=last + 1000)
+    got = pt.state["trades"]
+    key = lambda t: (t["symbol"], t["side"], t["opened_at"], t["closed_at"], t["reason"])
+    assert [key(t) for t in got] == [key(t) for t in expected]
+    assert [t["pnl"] for t in got] == pytest.approx([t["pnl"] for t in expected])
+    assert sum(p is not None for p in pt.pos.values()) <= 1
+
+
+def test_multi_coin_waits_for_the_slower_symbol(tmp_path):
+    c = two_coin_cfg()
+    d = {"AAA": klines(series(60, 1), H), "BBB": klines(series(60, 2), H)}
+    pt = PaperTrader(c, tmp_path)
+    k = 30
+    lagging = {"AAA": (d["AAA"].iloc[:k], to_4h(d["AAA"].iloc[:k])),
+               "BBB": (d["BBB"].iloc[:k - 1], to_4h(d["BBB"].iloc[:k - 1]))}
+    pt.update(lagging, now_ms=10**13)
+    assert pt.state["last_bar"] == d["BBB"]["close_time"].iloc[k - 2]   # common clock = slower coin
+    caught_up = {s: (d[s].iloc[:k], to_4h(d[s].iloc[:k])) for s in d}
+    assert pt.pending(caught_up)
+
+
+def test_old_single_symbol_state_is_migrated(tmp_path):
+    import json
+    (tmp_path / "paper.json").write_text(json.dumps({
+        "start_equity": 1000.0, "equity": 1012.5, "position": None,
+        "trades": [{"pnl": 12.5}], "last_bar": 123}), encoding="utf-8")
+    c = two_coin_cfg()
+    c["paper"]["symbols"] = ["BTCUSDT", "ETHUSDT"]
+    pt = PaperTrader(c, tmp_path)
+    assert pt.state["equity"] == 1012.5 and pt.state["last_bar"] == 123
+    assert pt.pos == {"BTCUSDT": None, "ETHUSDT": None}
+    assert pt.state["trades"][0]["symbol"] == "BTCUSDT"

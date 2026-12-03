@@ -38,13 +38,14 @@ def kline_row(k: dict) -> dict:
     }
 
 
-async def stream_closed_klines(ws_base: str, symbol: str, intervals: list[str]) -> AsyncIterator[tuple[str, dict]]:
-    """Yield (interval, kline_row) for each kline that has just closed. Raises on disconnect."""
-    streams = "/".join(f"{symbol.lower()}@kline_{i}" for i in intervals)
+async def stream_closed_klines(ws_base: str, subs: dict[str, list[str]]) -> AsyncIterator[tuple[str, str, dict]]:
+    """subs: {symbol: [intervals]}. Yield (symbol, interval, kline_row) for each kline that has
+    just closed. Raises on disconnect."""
+    streams = "/".join(f"{sym.lower()}@kline_{i}" for sym, ivs in subs.items() for i in ivs)
     url = f"{ws_base}/stream?streams={streams}"
     async with websockets.connect(url, ping_interval=None, max_size=2**20) as ws:
         async for raw in ws:
             msg = json.loads(raw)
             k = msg.get("data", {}).get("k")
             if k and k.get("x"):
-                yield k["i"], kline_row(k)
+                yield k["s"], k["i"], kline_row(k)

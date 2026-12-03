@@ -1,6 +1,6 @@
 # Cấu hình watcher. Sửa file này rồi chạy lại watcher là áp dụng.
 
-symbol = "BTCUSDT"
+symbol = "BTCUSDT"                                   # coin cho cảnh báo tín hiệu (SIGNAL)
 intervals = ["15m", "1h", "4h", "6h"]
 history_bars = 500                                   # số nến lịch sử nạp khi khởi động / kết nối lại
 
@@ -31,8 +31,12 @@ enabled = true                # tiền ảo, không bao giờ gửi lệnh lên 
 strategy = "trend_follow"     # trend_follow | trend_pullback | breakout | mean_reversion
 signal_interval = "6h"        # khung xét tín hiệu (walk-forward 2021-26: 6h tốt nhất; 1h/2h lỗ)
 market = "futures"            # spot (chỉ long) | futures (long + short)
+symbols = ["BTCUSDT", "ETHUSDT"]   # các coin giao dịch, dùng chung một vốn (thứ tự = ưu tiên khi cùng nến)
+max_open = 2                  # tối đa số lệnh mở cùng lúc
 equity = 1000                 # vốn ảo ban đầu (USDT)
-risk_pct = 3.0                # lỗ tối đa mỗi lệnh = 3% vốn (= ký quỹ 10% vốn × stop ở -30% ROE)
+risk_pct = 2.0                # lỗ tối đa mỗi lệnh = 2% vốn; 2 coin cùng mở = tối đa 4%
+                              # (backtest 2024-26: BTC+ETH 2% lãi +89% / sụt 30%; chỉ BTC 3%: +53% / 26%;
+                              #  thêm SOL làm kết quả xấu đi — xem research/btc_eth_sol.py)
 
 [markets.spot]
 fee_rate = 0.001              # 0,1% mỗi chiều (taker)
@@ -97,7 +101,7 @@ enabled = false
 testnet = true
 testnet_base = "https://demo-fapi.binance.com"   # nếu không kết nối được thử "https://testnet.binancefuture.com"
 capital_usdt = 1000           # vốn tối đa bot dùng để tính khối lượng (lấy min với số dư thật)
-max_notional_usdt = 3000      # trần giá trị một vị thế (USDT), chặn lỗi tính khối lượng
+max_notional_usdt = 2500      # trần giá trị một vị thế (USDT); 2 vị thế × 2500 / đòn bẩy 5 = vừa 1000 ký quỹ
 leverage = 5                  # đòn bẩy đặt trên sàn (chỉ quyết định ký quỹ; rủi ro vẫn là 3%/lệnh)
 margin_type = "CROSSED"       # CROSSED | ISOLATED
 kill_drawdown_pct = 40        # số dư giảm 40% từ đỉnh → ngừng vào lệnh mới (lệnh đang mở vẫn giữ stop)

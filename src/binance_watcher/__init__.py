@@ -70,17 +70,32 @@ def now_ms() -> int:
     return pd.Timestamp.now(tz="UTC").value // 1_000_000
 
 
-async def run_live(execu: "LiveExecutor | None", frames: dict, notifier: Notifier,
-                   client: httpx.AsyncClient, symbol: str) -> None:
-    if execu is None or not execu.engine.pending(frames["1h"], frames[execu.sig]):
+def book(data: dict, engine: "PaperTrader") -> dict:
+    """{symbol: (df1h, df_signal)} for a paper/live engine."""
+    return {sym: (data[sym]["1h"], data[sym][engine.sig]) for sym in engine.symbols}
+
+
+async def fetch_sentiment(client: httpx.AsyncClient, engine: "PaperTrader") -> dict | None:
+    if not engine.needs_sentiment:
+        return None
+    out = {}
+    for sym in engine.symbols:
+        try:
+            out[sym] = await fetch_recent(client, sym, now_ms())
+        except Exception as e:  # sentiment is optional data; the engine handles None
+            log.warning("Không lấy được funding/F&G %s: %r", sym, e)
+            out[sym] = (None, None)
+    return out
+
+
+async def run_live(execu: "LiveExecutor | None", data: dict, notifier: Notifier,
+                   client: httpx.AsyncClient) -> None:
+    if execu is None:
         return
-    fg = fu = None
-    try:
-        if execu.engine.needs_sentiment:
-            fg, fu = await fetch_recent(client, symbol, now_ms())
-    except Exception as e:  # sentiment is optional data; the engine handles None
-        log.warning("LIVE: không lấy được funding/F&G: %r", e)
-    actions, err = await safe_step(execu, frames, now_ms(), fg, fu)
+    frames = book(data, execu.engine)
+    if not execu.engine.pending(frames):
+        return
+    actions, err = await safe_step(execu, frames, now_ms(), await fetch_sentiment(client, execu.engine))
     mode = "testnet" if execu.lc.get("testnet", True) else "THẬT"
     if actions or err:
         line = {"mode": mode, "actions": actions, "error": err, "engine": execu.engine.summary()}
@@ -90,15 +105,15 @@ async def run_live(execu: "LiveExecutor | None", frames: dict, notifier: Notifie
         await notifier.telegram(text)
 
 
-async def run_paper(paper: "PaperTrader | None", frames: dict, notifier: Notifier,
-                    client: httpx.AsyncClient, symbol: str) -> None:
-    if paper is None or not paper.pending(frames["1h"], frames[paper.sig]):
+async def run_paper(paper: "PaperTrader | None", data: dict, notifier: Notifier,
+                    client: httpx.AsyncClient) -> None:
+    if paper is None:
+        return
+    frames = book(data, paper)
+    if not paper.pending(frames):
         return
     try:
-        fg = fu = None
-        if paper.needs_sentiment:
-            fg, fu = await fetch_recent(client, symbol, now_ms())
-        for e in paper.update(frames["1h"], frames[paper.sig], now_ms(), fg, fu):
+        for e in paper.update(frames, now_ms(), await fetch_sentiment(client, paper)):
             await notifier.emit_paper(e, format_event(e))
     except Exception as e:  # a paper-trading bug must not stop the watcher
         print(f"ERROR paper: {type(e).__name__}: {e}", flush=True)
@@ -112,11 +127,27 @@ def merge_bar(df: pd.DataFrame, row: dict, keep: int) -> pd.DataFrame:
     return df.tail(keep).reset_index(drop=True)
 
 
-async def load_all(client: httpx.AsyncClient, cfg: dict) -> dict[str, pd.DataFrame]:
-    frames = {}
-    for i in cfg["intervals"]:
-        frames[i] = await feed.fetch_history(client, cfg["rest_base"], cfg["symbol"], i, cfg["history_bars"])
-    return frames
+def subscriptions(cfg: dict, trading: bool) -> dict[str, list[str]]:
+    """{symbol: [intervals]}: the alert symbol with every configured interval, plus 1h and the
+    signal interval for each traded symbol (paper.symbols) when paper or live trading is on."""
+    subs = {cfg["symbol"]: list(cfg["intervals"])}
+    if trading:
+        pc = cfg["paper"]
+        for sym in pc.get("symbols") or [cfg["symbol"]]:
+            ivs = subs.setdefault(sym, [])
+            for iv in ("1h", pc.get("signal_interval", "4h")):
+                if iv not in ivs:
+                    ivs.append(iv)
+    return subs
+
+
+async def load_all(client: httpx.AsyncClient, cfg: dict, subs: dict[str, list[str]]) -> dict:
+    data: dict[str, dict[str, pd.DataFrame]] = {}
+    for sym, ivs in subs.items():
+        data[sym] = {}
+        for i in ivs:
+            data[sym][i] = await feed.fetch_history(client, cfg["rest_base"], sym, i, cfg["history_bars"])
+    return data
 
 
 async def run(cfg: dict) -> None:
@@ -131,8 +162,6 @@ async def run(cfg: dict) -> None:
         paper = None
         if cfg.get("paper", {}).get("enabled"):
             paper = PaperTrader(cfg, data_dir)
-            if not {"1h", paper.sig} <= set(cfg["intervals"]):
-                raise SystemExit(f"Paper trading cần intervals có cả \"1h\" và \"{paper.sig}\"")
             log.info("Paper trading BẬT: %s", paper.summary())
         execu = None
         lc = cfg.get("live", {})
@@ -141,36 +170,38 @@ async def run(cfg: dict) -> None:
             if not key or not secret:
                 raise SystemExit("[live] enabled nhưng thiếu API key/secret trong .env")
             execu = LiveExecutor(cfg, data_dir, BinanceFutures(key, secret, base, client))
-            if not {"1h", execu.sig} <= set(cfg["intervals"]):
-                raise SystemExit(f"Live cần intervals có cả \"1h\" và \"{execu.sig}\"")
             await execu.setup()
             print("LIVE " + json.dumps({"mode": "testnet" if lc.get("testnet", True) else "THẬT",
-                                        "base": base, "ready": True}), flush=True)
+                                        "base": base, "symbols": execu.symbols, "ready": True}), flush=True)
+        subs = subscriptions(cfg, bool(paper or execu))
+        engines = [e for e in (paper, execu.engine if execu else None) if e]
+        traded = {s for e in engines for s in e.symbols}
+        sig = engines[0].sig if engines else None
         while True:
             try:
-                frames = await load_all(client, cfg)
-                computed = {i: indicators.compute(f, ind_cfg) for i, f in frames.items()}
-                await run_paper(paper, frames, notifier, client, sym)
-                await run_live(execu, frames, notifier, client, sym)
+                data = await load_all(client, cfg, subs)
+                computed = {i: indicators.compute(f, ind_cfg) for i, f in data[sym].items() if i in cfg["intervals"]}
+                await run_paper(paper, data, notifier, client)
+                await run_live(execu, data, notifier, client)
                 snap = snapshot(cfg, computed, await ctx_cache.get(), paper)
                 notifier.write_state(snap)
                 print("READY " + json.dumps(snap, ensure_ascii=False), flush=True)
-                async for interval, row in feed.stream_closed_klines(cfg["ws_base"], sym, cfg["intervals"]):
+                async for s_sym, interval, row in feed.stream_closed_klines(cfg["ws_base"], subs):
                     backoff = 1
-                    frames[interval] = merge_bar(frames[interval], row, cfg["history_bars"])
-                    computed[interval] = indicators.compute(frames[interval], ind_cfg)
-                    bar_index = row["open_time"] // feed.INTERVAL_MS[interval]
+                    data[s_sym][interval] = merge_bar(data[s_sym][interval], row, cfg["history_bars"])
                     ctx = await ctx_cache.get()
-                    for s in signals.detect(computed[interval], sym, interval, ind_cfg):
-                        if cooldown.allow(interval, s.type, bar_index):
-                            s.context = ctx
-                            await notifier.emit(s)
-                    if paper and interval in ("1h", paper.sig):
-                        await run_paper(paper, frames, notifier, client, sym)
-                    if execu and interval in ("1h", execu.sig):
-                        await run_live(execu, frames, notifier, client, sym)
+                    if s_sym == sym and interval in cfg["intervals"]:
+                        computed[interval] = indicators.compute(data[sym][interval], ind_cfg)
+                        bar_index = row["open_time"] // feed.INTERVAL_MS[interval]
+                        for s in signals.detect(computed[interval], sym, interval, ind_cfg):
+                            if cooldown.allow(interval, s.type, bar_index):
+                                s.context = ctx
+                                await notifier.emit(s)
+                    if s_sym in traded and interval in ("1h", sig):
+                        await run_paper(paper, data, notifier, client)
+                        await run_live(execu, data, notifier, client)
                     notifier.write_state(snapshot(cfg, computed, ctx, paper))
-                    log.info("%s %s đóng nến %.2f", sym, interval, row["close"])
+                    log.info("%s %s đóng nến %.6g", s_sym, interval, row["close"])
                 raise ConnectionError("stream ended")
             except asyncio.CancelledError:
                 raise
@@ -186,7 +217,7 @@ async def replay(cfg: dict, bars: int) -> None:
     ind_cfg, sym = cfg["indicators"], cfg["symbol"]
     cooldown = signals.Cooldown(cfg["alerts"]["cooldown_bars"])
     async with httpx.AsyncClient(timeout=15) as client:
-        frames = await load_all(client, cfg)
+        frames = (await load_all(client, cfg, {sym: list(cfg["intervals"])}))[sym]
         ctx = await ContextCache(client, sym).get()  # current context, for the snapshot only
     for interval, df in frames.items():
         full = indicators.compute(df, ind_cfg)
