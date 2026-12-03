@@ -87,7 +87,11 @@ funding_short_min = -0.002    # không bán khống khi funding < -0,002% (phe s
 pyramid_max = 2               # thêm tối đa 2 lần
 pyramid_r = 1.0               # mỗi khi giá đi thêm 1R từ lần vào gần nhất (xét lúc đóng nến 6h)
 pyramid_frac = 0.5            # mỗi lần thêm = 1/2 khối lượng ban đầu
-pyramid_risk_cap = 1.0        # chỉ thêm nếu chạm stop vẫn không lỗ quá rủi ro ban đầu (3% vốn)
+pyramid_risk_cap = 1.0        # chỉ thêm nếu chạm stop vẫn không lỗ quá rủi ro ban đầu của lệnh
+# Không vào lệnh MỚI vào thứ 7, chủ nhật và ngày lễ thị trường Mỹ (giờ UTC); lệnh đang mở vẫn giữ, stop vẫn kéo.
+# Cuối tuần ít thanh khoản, phá đỉnh/đáy hay là giả (backtest: research/weekend.py — tốt hơn ở cả 2021-24 lẫn 2024-26).
+entry_days = [0, 1, 2, 3, 4]  # 0 = thứ 2 ... 4 = thứ 6
+holidays_as_weekend = true    # ngày lễ Mỹ (Năm mới, Lễ Tạ ơn, Giáng sinh, ...) tính như cuối tuần
 
 # ---------------------------------------------------------------------------
 # Đặt lệnh THẬT lên Binance Futures theo đúng chiến thuật ở [paper] / [strategies.trend_follow].
