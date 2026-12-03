@@ -6,7 +6,7 @@ import sys
 import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8")
 from binance_watcher import ROOT, load_config
-from binance_watcher.backtest import metrics
+from binance_watcher.backtest import metrics, positions
 from binance_watcher.paper import variant_cfg
 from binance_watcher.portfolio import build_frames, simulate_portfolio, DAY_MS
 from binance_watcher.trading import Market
@@ -20,7 +20,7 @@ SPANS = (("5 năm", t0, end_ms), ("nửa đầu", t0, split), ("nửa sau", spli
          ("12 tháng qua", end_ms - 365 * DAY_MS, end_ms))
 books = [("chính", cfg)] + [(v["name"], variant_cfg(cfg, v)) for v in cfg["paper"].get("variants", [])]
 frames_by_sig = {}
-summary, yearly = [], {}
+summary, yearly, all_tr = [], {}, {}
 for name, c in books:
     pc = c["paper"]
     sig, syms = pc["signal_interval"], pc["symbols"]
@@ -34,6 +34,7 @@ for name, c in books:
     row = {"bản": name, "cấu hình": f"{sig}/{p['lookback']} nến, {risk}%" + (", DCA" if p.get("dca_max") else "")}
     for tag, a, b in SPANS:
         tr, cv = simulate_portfolio(fr, c, mk, p, risk, a, b, mo)
+        all_tr.setdefault(name, {})[tag] = tr
         m = metrics(tr, cv, 1000)
         row[tag] = f"{m['return_pct']:+.0f}% / sụt {m['max_dd_pct']:.0f}%"
         if tag == "5 năm":
@@ -65,3 +66,48 @@ print(f"\nDữ liệu {pd.Timestamp(t0, unit='ms').date()} → {pd.Timestamp(end
 print(pd.DataFrame(summary).astype(object).fillna("").to_string(index=False))
 print("\nTheo năm (lãi trong năm, tính trên vốn đầu năm):")
 print(pd.DataFrame(yearly).fillna("").to_string())
+
+
+# ---- by coin -------------------------------------------------------------------------------
+def coin_stats(pos):
+    if not pos:
+        return {}
+    w = [t for t in pos if t["pnl"] > 0]
+    l = [t for t in pos if t["pnl"] <= 0]
+    best = max(pos, key=lambda t: t["pnl"])
+    worst = min(pos, key=lambda t: t["pnl"])
+    return {
+        "lệnh": len(pos), "long/short": f"{sum(t['side'] == 'long' for t in pos)}/{sum(t['side'] == 'short' for t in pos)}",
+        "thắng%": round(len(w) / len(pos) * 100, 1),
+        "lãi/lỗ USDT": round(sum(t["pnl"] for t in pos)),
+        "từ long": round(sum(t["pnl"] for t in pos if t["side"] == "long")),
+        "từ short": round(sum(t["pnl"] for t in pos if t["side"] == "short")),
+        "TB thắng R": round(sum(t["r"] for t in w) / len(w), 2) if w else None,
+        "TB thua R": round(sum(t["r"] for t in l) / len(l), 2) if l else None,
+        "lệnh tốt nhất": f"{best['pnl']:+.0f} ({best['r']:+.1f}R)",
+        "lệnh tệ nhất": f"{worst['pnl']:+.0f} ({worst['r']:+.1f}R)",
+        "giữ TB (ngày)": round(sum(t["hours"] for t in pos) / len(pos) / 24, 1),
+        "phí": round(sum(t["fees"] for t in pos)),
+    }
+
+
+for name, _ in books:
+    print(f"\n===== Bản {name}: chi tiết theo coin (5 năm, vốn chung 1000 USDT) =====")
+    pos = positions(all_tr[name]["5 năm"])
+    total = sum(t["pnl"] for t in pos)
+    rows = {}
+    for sym in sorted({t["symbol"] for t in pos}):
+        st = coin_stats([t for t in pos if t["symbol"] == sym])
+        st["% tổng lãi"] = f"{st['lãi/lỗ USDT'] / total * 100:.0f}%"
+        for tag in ("nửa đầu", "nửa sau", "12 tháng qua"):
+            st[f"USDT {tag}"] = round(sum(t["pnl"] for t in positions(all_tr[name][tag]) if t["symbol"] == sym))
+        rows[sym.removesuffix("USDT")] = st
+    print(pd.DataFrame(rows).to_string())
+    yr = {}
+    for t in pos:
+        y = pd.Timestamp(t["closed_at"], unit="ms").year
+        d = yr.setdefault(y, {})
+        k = t["symbol"].removesuffix("USDT")
+        d[k] = d.get(k, 0) + t["pnl"]
+    print("Lãi/lỗ USDT theo năm:")
+    print(pd.DataFrame(yr).T.sort_index().round(0).astype(int).to_string())

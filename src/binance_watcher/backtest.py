@@ -90,15 +90,20 @@ def simulate(frame: pd.DataFrame, name: str, cfg: dict, market: Market,
 
 
 def positions(trades: list[dict]) -> list[dict]:
-    """Merge partial-exit slices back into one record per position (keyed by entry time)."""
-    by: dict[int, dict] = {}
+    """Merge partial-exit slices back into one record per position (keyed by symbol + entry time,
+    so two coins opened on the same bar stay separate trades)."""
+    by: dict[tuple, dict] = {}
     for t in trades:
-        p = by.setdefault(t["opened_at"], {"opened_at": t["opened_at"], "side": t["side"], "pnl": 0.0,
-                                           "risk": 0.0, "fees": 0.0, "exits": []})
+        p = by.setdefault((t.get("symbol"), t["opened_at"]),
+                          {"symbol": t.get("symbol"), "opened_at": t["opened_at"], "side": t["side"],
+                           "pnl": 0.0, "risk": 0.0, "fees": 0.0, "exits": [], "closed_at": t["closed_at"],
+                           "hours": 0.0})
         p["pnl"] += t["pnl"]
         p["risk"] += t.get("risk", 0.0)
         p["fees"] += t["fees"]
         p["exits"].append(t["reason"])
+        p["closed_at"] = max(p["closed_at"], t["closed_at"])
+        p["hours"] = max(p["hours"], t.get("hours", 0.0))
     out = list(by.values())
     for p in out:
         p["r"] = p["pnl"] / p["risk"] if p["risk"] else 0.0

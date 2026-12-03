@@ -243,3 +243,12 @@ def test_paper_variants_have_own_state_and_params(tmp_path):
     ev = {"event": "OPEN", "book": "fast", "symbol": "ETHUSDT", "side": "long", "entry": 1.0, "stop": 0.9,
           "qty": 1, "notional": 1, "leverage": 1, "risk_usdt": 1, "reason": "x", "equity": 1, "time": "t"}
     assert format_event(ev).startswith("📄 PAPER [fast] mở lệnh MUA (long) ETH")
+
+
+def test_positions_keeps_two_coins_opened_on_the_same_bar_apart():
+    trades = [{"symbol": "BTCUSDT", "opened_at": 5, "closed_at": 9, "side": "long", "pnl": 10.0, "risk": 5.0,
+               "fees": 1.0, "reason": "stop"},
+              {"symbol": "ETHUSDT", "opened_at": 5, "closed_at": 8, "side": "long", "pnl": -5.0, "risk": 5.0,
+               "fees": 1.0, "reason": "stop"}]
+    pos = backtest.positions(trades)
+    assert len(pos) == 2 and {p["symbol"] for p in pos} == {"BTCUSDT", "ETHUSDT"}
