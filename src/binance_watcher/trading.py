@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 
 HOUR_MS = 3_600_000
 
@@ -312,6 +314,39 @@ def dca(pos: Position, prev: dict, cur: dict, p: dict, market: Market, equity: f
         pos.take_profit = pos.entry * (1 + sgn * p["dca_tp_pct"])
 
 
+@lru_cache(maxsize=1)
+def us_market_holidays() -> frozenset[date]:
+    """US stock-market holidays (NYSE-style) 2015-2035: New Year, MLK, Presidents, Good Friday,
+    Memorial, Juneteenth (from 2022), Independence, Labor, Thanksgiving, Christmas."""
+    import pandas as pd
+    from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay,
+                                        USMartinLutherKingJr, USMemorialDay, USPresidentsDay,
+                                        USThanksgivingDay, nearest_workday)
+
+    class Cal(AbstractHolidayCalendar):
+        rules = [Holiday("NewYear", month=1, day=1, observance=nearest_workday), USMartinLutherKingJr,
+                 USPresidentsDay, GoodFriday, USMemorialDay,
+                 Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=nearest_workday),
+                 Holiday("July4", month=7, day=4, observance=nearest_workday), USLaborDay, USThanksgivingDay,
+                 Holiday("Christmas", month=12, day=25, observance=nearest_workday)]
+
+    return frozenset(d.date() for d in Cal().holidays(pd.Timestamp("2015-01-01"), pd.Timestamp("2035-12-31")))
+
+
+def entry_day_ok(close_time: int, p: dict) -> bool:
+    """Calendar filter for NEW entries (open positions are always managed).
+    entry_days: allowed weekdays (0 = Monday ... 6 = Sunday) of the moment the signal bar closes,
+    in UTC + entry_utc_offset hours. holidays_as_weekend: a US market holiday counts as a Saturday."""
+    days = p.get("entry_days")
+    if days is None:
+        return True
+    t = datetime.fromtimestamp((close_time + 1) / 1000, tz=timezone.utc) + timedelta(hours=p.get("entry_utc_offset", 0))
+    wd = t.weekday()
+    if p.get("holidays_as_weekend") and t.date() in us_market_holidays():
+        wd = 5
+    return wd in days
+
+
 def vol_scaled_risk(risk_pct: float, cur: dict, p: dict) -> float:
     """C: scale risk by (typical volatility / current volatility), clipped to [vol_min, vol_max].
     Off unless p['vol_target'] is true. Calm market -> bigger, wild market -> smaller."""
@@ -354,7 +389,7 @@ def advance(pos: Position | None, equity: float, prev: dict, cur: dict, name: st
                 pyramid(pos, prev, cur, p, market, equity + sum(t["pnl"] for t in closed))
                 dca(pos, prev, cur, p, market, equity + sum(t["pnl"] for t in closed))
         equity += sum(t["pnl"] for t in closed)
-    if pos is None and allow_entry and equity > 0:
+    if pos is None and allow_entry and equity > 0 and entry_day_ok(cur["close_time"], p):
         e = entry_signal(prev, cur, name, p, ind_cfg, market.allow_short)
         if e:
             fill = entry_fill(e.side, e.price, market)

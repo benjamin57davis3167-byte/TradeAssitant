@@ -371,3 +371,24 @@ def test_dca_take_profit_closes_whole_position_through_advance():
     q.take_profit = 99.5
     ex = check_exit(q, {"open": 98.0, "high": 99.6, "low": 97.5, "close": 99.0}, 5)
     assert ex == (99.5, "take_profit")
+
+
+def test_entry_day_filter_weekends_and_us_holidays():
+    from binance_watcher.trading import entry_day_ok, us_market_holidays
+    import datetime as dt
+    ms = lambda y, m, d, h=0: int(dt.datetime(y, m, d, h, tzinfo=dt.timezone.utc).timestamp() * 1000) - 1
+    weekdays = {"entry_days": [0, 1, 2, 3, 4], "holidays_as_weekend": True}
+    assert entry_day_ok(ms(2026, 12, 2, 12), weekdays)            # Wednesday
+    assert not entry_day_ok(ms(2026, 12, 5, 12), weekdays)        # Saturday
+    assert not entry_day_ok(ms(2026, 11, 26, 12), weekdays)       # Thanksgiving (Thursday)
+    assert not entry_day_ok(ms(2026, 12, 25, 6), weekdays)        # Christmas (Friday)
+    assert entry_day_ok(ms(2026, 12, 25, 6), {"entry_days": [0, 1, 2, 3, 4]})   # holidays not counted
+    # a bar closing at Saturday 00:00 UTC is a Saturday entry; +7h it is Saturday 07:00 in Vietnam
+    assert not entry_day_ok(ms(2026, 12, 5, 0), weekdays)
+    # Friday 18:00 UTC = Saturday 01:00 in Vietnam
+    assert entry_day_ok(ms(2026, 12, 4, 18), weekdays)
+    assert not entry_day_ok(ms(2026, 12, 4, 18), {**weekdays, "entry_utc_offset": 7})
+    weekend_only = {"entry_days": [5, 6], "holidays_as_weekend": True}
+    assert entry_day_ok(ms(2026, 11, 26, 12), weekend_only) and not entry_day_ok(ms(2026, 12, 2, 12), weekend_only)
+    assert dt.date(2025, 4, 18) in us_market_holidays()           # Good Friday 2025
+    assert entry_day_ok(ms(2026, 12, 5, 12), {})                   # no filter configured
